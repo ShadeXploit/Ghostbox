@@ -1,14 +1,3 @@
-## Name Options
-
-| Name | Why |
-|---|---|
-| **ghostbox** | Clean, descriptive, easy to find on GitHub |
-| **mimic** | Short, one word, says exactly what it does |
-| **chameleon** | Classic, obvious metaphor |
-| **shadowbox** | Slightly more "red team" sounding |
-
-I'd go with **ghostbox** — short, memorable, not already taken by a major project.
-
 ## README
 
 ```markdown
