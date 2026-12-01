@@ -106,6 +106,4 @@ sudo systemctl daemon-reload
 
 ## Disclaimer
 
-For authorized red team engagements and bug bounty work only. You are responsible for having written permission to test any network.
-```
-
+For authorized red team engagements only. You are responsible for having written permission to test any network.
