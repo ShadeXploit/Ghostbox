@@ -5,6 +5,7 @@
 Interactive drop box fingerprinting setup for Kali Linux.
 
 ## What it does
+This is a oneshot script makes it very difficult for SOC teams to see your traffic of your dropboxes + OS fingerprinting + MAC address + DHCP  
 
 | Step | Action | Defeats |
 |------|--------|---------|
@@ -37,7 +38,7 @@ Original MAC and hostname are saved to `/etc/ghostbox/` on first run for easy re
 ## Install
 
 ```bash
-git clone https://github.com/<you>/ghostbox.git
+git clone https://github.com/ShadeXploit/Ghostbox.git
 cd ghostbox
 chmod +x ghostbox.sh
 ```
