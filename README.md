@@ -1,5 +1,6 @@
-./ghostbox-banner.png
 # Ghostbox
+
+![Ghostbox Banner](./ghostbox-banner.png)
 
 Interactive drop box fingerprinting setup for Kali Linux.
 
