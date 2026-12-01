@@ -1,10 +1,8 @@
-# Ghostbox
-
 ![Ghostbox Banner](./ghostbox-banner.png)
 
-Interactive drop box fingerprinting setup for Kali Linux.
+# Ghostbox
 
-One script. One menu. Blends in.
+Interactive drop box fingerprinting setup for Kali Linux.
 
 ## What it does
 
