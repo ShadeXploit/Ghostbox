@@ -1,4 +1,4 @@
-# ghostbox
+# Ghostbox
 
 Interactive drop box fingerprinting setup for Kali Linux.
 
