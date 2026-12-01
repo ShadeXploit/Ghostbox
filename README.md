@@ -2,7 +2,7 @@
 
 Interactive drop box fingerprinting setup for Kali Linux.
 
-One script. One prompt. Blends in.
+One script. One menu. Blends in.
 
 ## What it does
 
@@ -14,11 +14,25 @@ One script. One prompt. Blends in.
 | 4 | Spoofs DHCP vendor + PRL as Windows | FingerBank, PacketFence, Infoblox, NDR |
 | 5 | Optional: autossh reverse tunnel to VPS | C2 without WireGuard/Tailscale signature |
 
+## Persistence
+
+Everything survives reboots:
+
+| Setting | Mechanism |
+|---------|-----------|
+| MAC | `ghostbox-mac.service` (systemd oneshot) |
+| Hostname | `hostnamectl` → `/etc/hostname` |
+| Sysctl | `/etc/sysctl.d/90-stealth.conf` |
+| DHCP | `/etc/dhcpcd.conf` |
+| Tunnel | `stealth-tunnel.service` (systemd) |
+
+Original MAC and hostname are saved to `/etc/ghostbox/` on first run for easy revert.
+
 ## Requirements
 
 - Kali Linux (or any Debian-based with `dhcpcd`, `autossh`, `systemd`)
 - Root access
-- A VPS with SSH access (only for step 5)
+- A VPS with SSH access (only for the tunnel)
 
 ## Install
 
@@ -34,67 +48,104 @@ chmod +x ghostbox.sh
 sudo ./ghostbox.sh
 ```
 
-Follow the prompts. It verifies each step and prints a summary.
+### Menu
+
+```
+=========================================
+  GHOSTBOX
+=========================================
+  1) Full setup (MAC + host + sysctl + DHCP + tunnel)
+  2) Change MAC only
+  3) Change hostname only
+  4) Show current status
+  5) Revert everything
+  0) Quit
+=========================================
+```
+
+- **1** — Full interactive setup. Asks for MAC, hostname, interface, DHCP spoof, sysctl, and optional tunnel.
+- **2** — Swap to a different MAC without touching anything else. Useful mid-engagement if the cloned device comes back online.
+- **3** — Swap hostname only.
+- **4** — Shows current MAC, hostname, TTL, timestamps, DHCP status, persistence status, tunnel status.
+- **5** — Restores original MAC and hostname, removes all stealth configs and services.
 
 ## Example session
 
 ```
 =========================================
-  DROP BOX STEALTH CONFIGURATOR
+  GHOSTBOX
 =========================================
+  1) Full setup (MAC + host + sysctl + DHCP + tunnel)
+  2) Change MAC only
+  3) Change hostname only
+  4) Show current status
+  5) Revert everything
+  0) Quit
+=========================================
+  Select: 1
 
 Target MAC address (e.g., aa:bb:cc:dd:ee:ff): a4:5e:60:12:34:56
 Target hostname (e.g., laptop-jdoe-01): laptop-jdoe-02
 Interface name (default: eth0): eth0
 
 Spoof DHCP as Windows? [Y/n]: Y
-Set TTL to 128 (Windows-like)? [Y/n]: Y
-Disable TCP timestamps? [Y/n]: Y
+Set TTL to 128 + disable timestamps? [Y/n]: Y
 
 -----------------------------------------
   APPLYING...
 -----------------------------------------
 
-[1/5] Setting MAC to a4:5e:60:12:34:56 on eth0
+Setting MAC to a4:5e:60:12:34:56 on eth0
       ✓ MAC set: a4:5e:60:12:34:56
-[2/5] Setting hostname to laptop-jdoe-02
+      ✓ Persisted (survives reboot)
+Setting hostname to laptop-jdoe-02
       ✓ Hostname set: laptop-jdoe-02
-[3/5] Applying sysctl settings
-      ✓ sysctl applied
+      ✓ Persisted (hostnamectl writes /etc/hostname)
+[3/5] Applying sysctl
+      ✓ sysctl applied (persists via /etc/sysctl.d/)
 [4/5] Spoofing DHCP as Windows
-      ✓ DHCP spoofing active
+      ✓ DHCP spoofing active (persists via /etc/dhcpcd.conf)
+
+Set up autossh reverse tunnel? [y/N]: Y
 [5/5] Configuring autossh
-      ✓ Tunnel running
+  VPS hostname/IP: 203.0.113.5
+  VPS SSH user: root
+  VPS SSH port (default 22): 22
+  Remote port to expose (default 4444): 4444
+  Local port to listen on (default 4444): 4444
+  SSH key path (default /root/.ssh/id_ed25519): /root/.ssh/id_ed25519
+      ✓ Tunnel running (persists via systemd)
 
 =========================================
-  DONE
+  CURRENT STATUS
 =========================================
+  Interface:  eth0
+  MAC:        a4:5e:60:12:34:56
+  Hostname:   laptop-jdoe-02
+  TTL:        128
+  Timestamps: 0
+  DHCP:       Windows spoof active
+  MAC persist:  yes (systemd)
+  Tunnel:       enabled
 ```
+
+## Files created
+
+| Path | Purpose |
+|------|---------|
+| `/etc/ghostbox/original_mac` | Your real MAC (for revert) |
+| `/etc/ghostbox/original_hostname` | Your real hostname (for revert) |
+| `/etc/ghostbox/mac` | Currently set stealth MAC |
+| `/etc/ghostbox/hostname` | Currently set stealth hostname |
+| `/etc/systemd/system/ghostbox-mac.service` | MAC persistence on boot |
+| `/etc/systemd/system/stealth-tunnel.service` | Tunnel persistence |
+| `/etc/sysctl.d/90-stealth.conf` | TTL + timestamps |
+| `/etc/dhcpcd.conf` | DHCP fingerprint (stealth block appended) |
+| `/etc/dhcpcd.conf.bak` | Original DHCP config backup |
 
 ## Reverting
 
-```bash
-# MAC
-sudo ip link set eth0 down
-sudo ip link set eth0 address <original-mac>
-sudo ip link set eth0 up
-
-# Hostname
-sudo hostnamectl set-hostname <original>
-
-# Sysctl
-sudo rm /etc/sysctl.d/90-stealth.conf
-sudo sysctl --system
-
-# DHCP
-sudo cp /etc/dhcpcd.conf.bak /etc/dhcpcd.conf
-sudo systemctl restart dhcpcd
-
-# Tunnel
-sudo systemctl disable --now stealth-tunnel
-sudo rm /etc/systemd/system/stealth-tunnel.service
-sudo systemctl daemon-reload
-```
+Just run the script and select option **5**. It restores everything from the saved originals and removes all services and config files.
 
 ## Notes
 
@@ -102,8 +153,7 @@ sudo systemctl daemon-reload
 - **Recon first.** Before running, map the target network: `arp -a`, `nmap -sn`, check switch ARP tables. You need a valid MAC + hostname to clone.
 - **DHCP PRL.** The script uses a generic Windows PRL. For maximum fidelity, capture the real device's DHCP Discover with `tcpdump -i eth0 port 67` and use its exact Option 55 values.
 - **TCP option order** is not spoofed — it's hardcoded in the Linux kernel. Most SOCs aren't running p0f passively, so this is acceptable. If you need to cover it, route through a TCP proxy.
-- **Not persistent across reboots** except the sysctl and systemd tunnel. Re-run the script after a reboot.
 
 ## Disclaimer
 
-For authorized red team engagements only. You are responsible for having written permission to test any network.
+For authorized red team engagements and bug bounty work only. You are responsible for having written permission to test any network.
