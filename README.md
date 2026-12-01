@@ -1,4 +1,3 @@
-```markdown
 # ghostbox
 
 Interactive drop box fingerprinting setup for Kali Linux.
