@@ -35,7 +35,8 @@
 #   ghostbox.sh apply --preset acme-mac -y
 #
 # A BOTCHED TEST COSTS ONE REFLASH, NOT A BRICK. Re-applying on an active
-# engagement exits 4 by design; use --force to layer a change.
+# engagement exits 4 from the CLI by design; use --force to layer a change.
+# From the TUI you are simply asked whether to layer.
 #
 # ============================================================================
 # STUNNEL - read before using --stunnel
@@ -111,6 +112,8 @@
 # Commands:
 #   apply | verify | revert | status | check | profiles | preset | history | menu
 #
+# Every flag below has an equivalent in the menu (run with no arguments).
+#
 # Apply options:
 #   -p, --profile NAME     windows | mac | macos | linux | generic | custom
 #       --preset NAME      load a preset first (flags still override)
@@ -176,7 +179,7 @@ readonly PRL_LINUX="1,3,6,12,15,28,42"
 
 CMD=menu
 YES=0; QUIET=0; VERBOSE=0; DRY=0; FORCE=0; PERSIST=1; BOOTCHECK=0
-JSON=0; PARANOID=0; IDENTITY=1; LLDP=1; STUNNEL=0; QUICK=0
+JSON=0; PARANOID=0; IDENTITY=1; LLDP=1; STUNNEL=0; QUICK=0; MENU_MODE=0
 ENGAGEMENT=''; ENG_ID=''; ENG_PATH=''; PROFILE=${PROFILE-}; PRESET=${PRESET-}
 IFACE=${IFACE-}; MAC=${MAC-}; OUI=${OUI-}; HOST=${HOST-}
 MAC_EXPLICIT=0; BACKEND_EFF=${BACKEND_EFF-}
@@ -269,6 +272,8 @@ is_pi_oui() {
     for o in $OUI_PI; do [[ ${oui,,} == "$o" ]] && return 0; done
     return 1
 }
+
+yn() { [[ ${1-} == 1 || ${1-} == Y ]] && printf yes || printf no; }
 
 # -------------------------------------------------------------- profiles ----
 profile_get() {
@@ -522,10 +527,18 @@ manifest_get() {
     return 0
 }
 
+# Returns 1 if the caller should abort (declined to layer, in menu mode).
 open_engagement() {
     local id; id=$(current_id)
     if [[ -n $id ]]; then
-        (( FORCE )) || die "engagement $id active (--force to layer, or revert first)" 4
+        if (( ! FORCE )); then
+            if (( MENU_MODE )); then
+                confirm "engagement $id is active - layer on top of it?" || return 1
+                FORCE=1
+            else
+                die "engagement $id active (--force to layer, or revert first)" 4
+            fi
+        fi
         ENG_ID=$id
         dbg "layering onto $ENG_ID"
     else
@@ -535,6 +548,7 @@ open_engagement() {
         printf '%s\n' "$ENG_ID" >"$CURRENT_FILE"
     fi
     ENG_PATH=$(eng_dir "$ENG_ID")
+    return 0
 }
 
 capture_originals() {
@@ -1210,9 +1224,13 @@ run_apply() {
         warn "current MAC is not a Pi OUI ($cur) - confirm you are on the right box"
     fi
 
-    confirm "Apply?" || return 0
+    if (( DRY )); then
+        note "dry run - nothing changed"
+        return 0
+    fi
 
-    open_engagement
+    confirm "Apply?" || return 0
+    open_engagement || return 1
     capture_originals
     write_manifest
 
@@ -1232,7 +1250,7 @@ run_apply() {
     apply_bootcheck
 
     renew_lease "$IFACE"
-    (( DRY )) || sync
+    sync
     say ""
     do_status
     if (( PARANOID )); then say ""; do_verify; fi
@@ -1418,48 +1436,257 @@ parse_args() {
     done
 }
 
-# ------------------------------------------------------------------ menu ----
-menu() {
-    while :; do
-        cat <<'EOF'
+# ------------------------------------------------------------------- TUI ----
+# Each action runs in a subshell so a die/exit returns to the menu instead of
+# dropping the operator to a shell. Codes are interpreted for feedback.
+menu_action() {
+    local rc=0
+    ( "$@" ) || rc=$?
+    case $rc in
+        0) ;;
+        4)  note "engagement active - use the Layer option" ;;
+        5)  warn "verify failed, see output above" ;;
+        3)  warn "preflight failed, see output above" ;;
+        *)  warn "action returned $rc" ;;
+    esac
+}
 
-=========================================
-  GHOSTBOX
-=========================================
-  1) Apply profile
-  2) Change MAC only
-  3) Change hostname only
-  4) Status
-  5) Verify
-  6) Revert active engagement
-  7) List profiles
-  8) History
-  0) Quit
-=========================================
+toggle_bit() { # varname
+    local v=$1 cur=${!1}
+    if [[ ${cur:-1} == 1 ]]; then printf -v "$v" '%s' 0; else printf -v "$v" '%s' 1; fi
+}
+
+toggle_yn() { # varname, default Y
+    local v=$1 cur=${!1}
+    case ${cur:-Y} in
+        Y) printf -v "$v" '%s' N ;;
+        *) printf -v "$v" '%s' Y ;;
+    esac
+}
+
+show_settings() {
+    local iface=${IFACE:-$(default_iface)}
+    printf '\n--- settings ---\n'
+    printf ' profile     : %s\n' "${PROFILE:-windows}"
+    printf ' interface   : %s\n' "${iface:-none}"
+    printf ' MAC         : %s\n' "${MAC:-<generate>}"
+    printf ' hostname    : %s\n' "${HOST:-<auto>}"
+    printf ' OUI         : %s\n' "${OUI:-<profile default>}"
+    printf ' TTL         : %s   timestamps: %s\n' "${TTL_OVERRIDE:-<profile>}" "${TS_OVERRIDE:-<profile>}"
+    printf ' backend     : %s\n' "${BACKEND:-auto}"
+    printf ' identity    : %s\n' "$(yn "$IDENTITY")"
+    printf ' LLDP        : %s\n' "$(yn "$LLDP")"
+    printf ' DHCP        : %s\n' "$(yn "${SPOOF_DHCP:-Y}")"
+    printf ' persist     : %s\n' "$(yn "$PERSIST")"
+    printf ' bootcheck   : %s\n' "$(yn "$BOOTCHECK")"
+    if [[ ${SETUP_SSH:-N} == Y ]]; then
+        printf ' tunnel      : yes -> %s@%s:%s -R %s:%s%s\n' \
+            "${VPS_USER:-?}" "${VPS_HOST:-?}" "${VPS_PORT:-?}" \
+            "${RPORT:-?}" "${LPORT:-?}" "$( (( STUNNEL )) && printf ' (TLS)' || true)"
+    else
+        printf ' tunnel      : no\n'
+    fi
+    printf ' seed        : %s\n' "${SEED:-<random per box>}"
+    printf ' engagement  : %s\n' "${ENGAGEMENT:-<none>}"
+    printf ' profile now : %s\n' "${PROFILE:-windows}"
+    printf -- '---------------\n'
+}
+
+tunnel_wizard() {
+    printf '\n'
+    [[ -n $VPS_HOST ]] || ask VPS_HOST "  VPS address: " ""
+    [[ -n $VPS_HOST ]] || { warn "VPS address required"; return 1; }
+    [[ -n $VPS_USER ]] || ask VPS_USER "  VPS user: " ""
+    [[ -n $VPS_USER ]] || { warn "VPS user required"; return 1; }
+    [[ -n $VPS_PORT ]] || ask VPS_PORT "  VPS SSH port [443]: " 443
+    [[ -n $RPORT ]]    || ask RPORT    "  Remote port to expose [4444]: " 4444
+    [[ -n $LPORT ]]    || ask LPORT    "  Local port to forward [4444]: " 4444
+    [[ -n $SSH_KEY ]]  || ask SSH_KEY  "  SSH key [/root/.ssh/id_ed25519]: " /root/.ssh/id_ed25519
+    valid_port "$VPS_PORT" || { warn "bad VPS port"; return 1; }
+    valid_port "$RPORT"    || { warn "bad remote port"; return 1; }
+    valid_port "$LPORT"    || { warn "bad local port"; return 1; }
+    SETUP_SSH=Y
+    local a
+    ask a "  Wrap transport in TLS (needs VPS stunnel)? [y/N]: " N
+    [[ ${a,,} == y* ]] && STUNNEL=1 || STUNNEL=0
+    ok "tunnel configured: $VPS_USER@$VPS_HOST:$VPS_PORT -R $RPORT:$LPORT"
+}
+
+settings_menu() {
+    while :; do
+        show_settings
+        cat <<'EOF'
+  1) profile            10) toggle persist
+  2) interface          11) toggle bootcheck
+  3) MAC                12) tunnel wizard
+  4) hostname           13) toggle stunnel
+  5) OUI                14) seed
+  6) TTL                15) engagement label
+  7) timestamps         16) clear MAC/hostname (regenerate)
+  8) backend            17) reset all to defaults
+  9) toggle identity    0) back
 EOF
         local c
         if ! IFS= read -rp "  Select: " c; then printf '\n'; exit 0; fi
         case $c in
-            1) local p; ask p "  Profile [windows/mac/linux/generic]: " windows
-               PROFILE=$p; MAC=''; HOST=''; run_apply ;;
-            2) IFACE=${IFACE:-$(default_iface)}
-               local nm; ask nm "  New MAC or 'random': " random
-               [[ ${nm,,} == random ]] && nm=$(random_la_mac)
-               valid_mac "$nm" || { warn "bad MAC"; continue; }
-               resolve_backend; open_engagement; capture_originals
-               apply_mac "$nm" || true; renew_lease "$IFACE" ;;
-            3) local nh; ask nh "  New hostname: " "host-$RANDOM"
-               valid_hostname "$nh" || { warn "bad hostname"; continue; }
-               open_engagement; capture_originals; apply_hostname "$nh" || true ;;
-            4) do_status ;;
-            5) do_verify ;;
-            6) do_revert ;;
-            7) profile_list ;;
-            8) do_history ;;
+            1) local p; ask p "  profile [windows/mac/linux/generic/custom]: " "${PROFILE:-windows}"
+               [[ $p == macos ]] && p=mac
+               if [[ $p == custom ]] || profile_get "$p" ttl >/dev/null 2>&1; then
+                   PROFILE=$p; MAC=''; HOST=''; OUI=''; TTL_OVERRIDE=''; TS_OVERRIDE=''
+               else warn "unknown profile: $p"; fi ;;
+            2) local i; ask i "  interface: " "${IFACE:-$(default_iface)}"
+               if valid_iface "$i"; then IFACE=$i; else warn "no such interface: $i"; fi ;;
+            3) local m; ask m "  MAC (blank or 'random' to generate): " ""
+               if [[ -z $m || ${m,,} == random ]]; then MAC=''; MAC_EXPLICIT=0
+               elif valid_mac "$m"; then MAC=$m; MAC_EXPLICIT=1
+               else warn "bad MAC: $m"; fi ;;
+            4) local h; ask h "  hostname (blank for auto): " ""
+               if [[ -z $h ]]; then HOST=''
+               elif valid_hostname "$h"; then HOST=$h
+               else warn "bad hostname: $h"; fi ;;
+            5) local o; ask o "  OUI (blank for profile default): " "${OUI}"
+               if [[ -z $o ]]; then OUI=''
+               elif valid_oui "$o"; then OUI=$o
+               else warn "bad OUI: $o"; fi ;;
+            6) local t; ask t "  TTL (blank for profile default): " "${TTL_OVERRIDE}"
+               if [[ -z $t ]]; then TTL_OVERRIDE=''
+               elif [[ $t =~ ^[0-9]+$ ]] && (( t >= 1 && t <= 255 )); then TTL_OVERRIDE=$t
+               else warn "bad TTL: $t"; fi ;;
+            7) local s; ask s "  timestamps on/off (blank for profile default): " "${TS_OVERRIDE}"
+               case ${s,,} in
+                   '') TS_OVERRIDE='' ;;
+                   on|1|yes) TS_OVERRIDE=on ;;
+                   off|0|no) TS_OVERRIDE=off ;;
+                   *) warn "bad value: $s" ;;
+               esac ;;
+            8) local b; ask b "  backend [auto/networkd/dhclient/dhcpcd/nm]: " "${BACKEND:-auto}"
+               case $b in
+                   auto|networkd|dhclient|dhcpcd|nm) BACKEND=$b ;;
+                   *) warn "bad backend: $b" ;;
+               esac ;;
+            9)  toggle_bit IDENTITY ;;
+            10) toggle_bit PERSIST ;;
+            11) toggle_bit BOOTCHECK ;;
+            12) tunnel_wizard || true ;;
+            13) toggle_bit STUNNEL ;;
+            14) local sd; ask sd "  seed (blank = random per box): " "${SEED}"
+                if [[ -z $sd ]]; then SEED=''
+                elif [[ $sd =~ ^[0-9]+$ ]]; then SEED=$sd
+                else warn "seed must be numeric"; fi ;;
+            15) local e; ask e "  engagement label: " "${ENGAGEMENT}"
+                if [[ -z $e ]]; then ENGAGEMENT=''
+                elif valid_label "$e"; then ENGAGEMENT=$e
+                else warn "bad label: $e"; fi ;;
+            16) MAC=''; MAC_EXPLICIT=0; HOST=''; ok "MAC and hostname will regenerate" ;;
+            17) PROFILE=''; IFACE=''; MAC=''; MAC_EXPLICIT=0; HOST=''; OUI=''
+                TTL_OVERRIDE=''; TS_OVERRIDE=''; BACKEND=''; SEED=''; ENGAGEMENT=''
+                IDENTITY=1; LLDP=1; SPOOF_DHCP=''; PERSIST=1; BOOTCHECK=0
+                SETUP_SSH=''; STUNNEL=0; VPS_HOST=''; VPS_USER=''; VPS_PORT=''
+                RPORT=''; LPORT=''; SSH_KEY=''
+                ok "settings reset to defaults" ;;
+            0) return 0 ;;
+            *) warn "invalid option" ;;
+        esac
+    done
+}
+
+preset_menu() {
+    while :; do
+        printf '\n--- presets ---\n'
+        local names; names=$(ls -1 "$PRESET_DIR" 2>/dev/null | sed 's/\.env$//' || true)
+        if [[ -n $names ]]; then printf '%s\n' "$names" | sed 's/^/  /'
+        else printf '  (none)\n'; fi
+        cat <<'EOF'
+  1) apply a preset      4) show a preset
+  2) save current as     5) delete a preset
+  3) list                0) back
+EOF
+        local c n
+        if ! IFS= read -rp "  Select: " c; then printf '\n'; exit 0; fi
+        case $c in
+            1) ask n "  preset name: " ""
+               [[ -n $n ]] || continue
+               if [[ -f $(preset_path "$n") ]]; then
+                   menu_action load_and_apply "$n"
+               else warn "no such preset: $n"; fi ;;
+            2) ask n "  new preset name: " ""
+               [[ -n $n ]] || continue
+               menu_action cmd_preset save "$n" ;;
+            3) [[ -n $names ]] && printf '%s\n' "$names" || printf '  (none)\n' ;;
+            4) ask n "  preset name: " ""; [[ -n $n ]] && cmd_preset show "$n" ;;
+            5) ask n "  preset name: " ""; [[ -n $n ]] && menu_action cmd_preset delete "$n" ;;
+            0) return 0 ;;
+            *) warn "invalid option" ;;
+        esac
+    done
+}
+
+load_and_apply() {
+    load_preset "$1"
+    run_apply
+}
+
+menu() {
+    MENU_MODE=1
+    while :; do
+        printf '\n'
+        show_settings
+        cat <<'EOF'
+  1) apply with current settings
+  2) preview only (dry run)
+  3) presets
+  4) settings
+  5) preflight check
+  6) status
+  7) verify
+  8) revert active engagement
+  9) change MAC only
+  10) change hostname only
+  11) list profiles
+  12) history
+  0) quit
+EOF
+        local c
+        if ! IFS= read -rp "  Select: " c; then printf '\n'; exit 0; fi
+        case $c in
+            1) DRY=0; menu_action run_apply ;;
+            2) DRY=1; menu_action run_apply; DRY=0 ;;
+            3) preset_menu ;;
+            4) settings_menu ;;
+            5) menu_action do_check ;;
+            6) menu_action do_status ;;
+            7) menu_action do_verify ;;
+            8) menu_action do_revert ;;
+            9) IFACE=${IFACE:-$(default_iface)}
+               local m; ask m "  new MAC or 'random': " random
+               [[ ${m,,} == random ]] && m=$(random_la_mac)
+               if valid_mac "$m"; then
+                   MAC=$m; MAC_EXPLICIT=1
+                   menu_action quick_mac
+               else warn "bad MAC: $m"; fi ;;
+            10) local h; ask h "  new hostname: " "host-$RANDOM"
+                if valid_hostname "$h"; then HOST=$h; menu_action quick_host
+                else warn "bad hostname: $h"; fi ;;
+            11) profile_list ;;
+            12) do_history ;;
             0) say "Bye."; exit 0 ;;
             *) warn "invalid option" ;;
         esac
     done
+}
+
+quick_mac() {
+    resolve_backend
+    open_engagement || return 1
+    capture_originals
+    apply_mac "$MAC" || true
+    renew_lease "$IFACE"
+}
+
+quick_host() {
+    open_engagement || return 1
+    capture_originals
+    apply_hostname "$HOST" || true
 }
 
 # ------------------------------------------------------------------ main ----
