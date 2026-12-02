@@ -2,9 +2,85 @@
 # ghostbox.sh - drop-box fingerprint control for red-team engagements
 # Target platform: Kali Linux on Raspberry Pi (ARM64)
 #
+# ============================================================================
+# STUNNEL - read before using --stunnel
+# ============================================================================
+# --stunnel wraps the SSH transport in TLS so egress sees an opaque TLS
+# session to port 443 instead of "SSH-2.0-OpenSSH_9.x Debian" on 22.
+#
+# This only works if the VPS side is already listening. Required on the VPS:
+#
+#   1. stunnel in server mode, accept 0.0.0.0:443, connect 127.0.0.1:22
+#   2. a certificate (self-signed is fine, the client does not verify)
+#   3. sshd on the VPS reachable on loopback
+#
+# Without that, the tunnel falls back to plain SSH on 443. Still better than
+# 22 because it survives most egress filters, but a passive DPI box sees the
+# SSH banner. Set --vps-port to match whatever your VPS listens on.
+#
+# Host key handling: the unit passes -o HostKeyAlias=<vps>, so the key is
+# stored under the real name even though the socket goes to 127.0.0.1.
+# Pre-seed known_hosts before deploying or accept-new will take whatever
+# answers first.
+#
+# ============================================================================
+# WORKFLOW
+# ============================================================================
+#   1. flash a clean Kali image
+#   2. boot it, get network, let it finish first-boot expansion
+#   3. recon: pick the OUI and hostname you want to blend into
+#   4. ./ghostbox.sh check --profile <p>        # exit 3 means fix something
+#   5. ./ghostbox.sh apply --profile <p> ... -y
+#   6. ./ghostbox.sh verify                     # or use --paranoid
+#   7. sync && systemctl poweroff
+#   8. deploy, power on at the target
+#
+# CLONE ORDER: dd the card BEFORE step 5, never after. A card cloned after
+# apply carries the same machine-id, MAC, hostname, DUID and SSH host keys,
+# and two boxes on the same segment become trivially linkable.
+#
+# ============================================================================
+# PERSISTENCE - what survives a reboot and what does not
+# ============================================================================
+# Persists (by design):
+#   MAC          udev .link file + fallback oneshot unit with device wait
+#   hostname     /etc/hostname, dhcpcd/networkd told not to overwrite it
+#   /etc/hosts   127.0.1.1 entry
+#   TTL, timestamps   /etc/sysctl.d/90-stealth.conf
+#   DHCP fingerprint  backend config, applied before any lease
+#   LLDP         lldpd config + enabled service
+#   machine-id   /etc/machine-id and the dbus copy
+#   SSH host keys     regenerated on disk
+#   tunnel       enabled unit
+#
+# Does NOT persist:
+#   DUID         deliberately deleted at apply, so a fresh one is minted on
+#                the next boot. Re-running apply --force rotates it again.
+#   the lease    the target's DHCP server assigns a new one, which is the
+#                point.
+#
+# After power-on, verify with:
+#   journalctl -u ghostbox-bootcheck -b     (if --enable-bootcheck was used)
+#   ip -br link show <iface>                (MAC must not be dc:a6:32 etc.)
+#   sysctl net.ipv4.ip_default_ttl
+#
+# ============================================================================
+# KNOWN TELLS - what this cannot hide
+# ============================================================================
+#   p0f / nmap -O      still Linux. TCP option ordering and window scaling
+#                      need a userspace stack or a kernel patch.
+#   OUI vs baseline    an Apple prefix on a port that was a Pi yesterday is
+#                      suspicious in an inventory with history.
+#   802.1X / MAB       a spoofed MAC breaks MAB unless it is enrolled.
+#   tunnel beacon      a persistent outbound connection. ServerAliveInterval
+#                      is 60s; expect a packet a minute.
+#   no SMB/NetBIOS     a "Windows" box that never speaks SMB is thin.
+#   interface naming   eth0 vs end0 differs across Pi models and kernels.
+#                      Keep the card paired with the model it was built on.
+#
 # Commands:
 #   apply      apply a profile or preset (default)
-#   verify     capture a live DHCP exchange and diff it against the profile
+#   verify     diff live state against the manifest (--quick skips the flap)
 #   revert     restore the box from the active engagement manifest
 #   status     show current state (--json for wrappers)
 #   check      preflight the environment, change nothing (exit 3 on failure)
@@ -29,40 +105,43 @@
 #       --dhcp / --no-dhcp
 #       --tunnel / --no-tunnel
 #       --vps HOST --vps-user U --vps-port P --rport P --lport P --key PATH
-#       --stunnel          wrap the tunnel transport in TLS (needs VPS side)
+#       --stunnel          wrap the tunnel transport in TLS (see above)
 #       --seed N           deterministic MAC/hostname (default: per-box random)
 #       --engagement NAME  label for the manifest
-#       --no-persist       do not install systemd units
+#       --enable-bootcheck install a boot-time state check that logs
+#       --no-persist       do not install systemd units or the .link file
 #       --dry-run          print the plan, change nothing
 #       --force            layer onto an active engagement
 #
 # Global: -y/--yes  -q/--quiet  -v/--verbose  -h/--help
 #
 # Exit: 0 ok  1 error  2 usage  3 preflight  4 conflict  5 verify failed
-#
-# Known limit: TTL, timestamps and DHCP are spoofable from userspace. TCP
-# option ordering and window scaling are not, so p0f and nmap -O still
-# classify the box as Linux. Use --verify to confirm what you did change.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
 readonly PROG=${0##*/}
+readonly SELF=$(readlink -f "${BASH_SOURCE[0]}")
 readonly STATE_ROOT=/var/lib/ghostbox
 readonly PRESET_DIR=/etc/ghostbox/presets
 readonly CURRENT_FILE=$STATE_ROOT/current
 readonly MAC_UNIT=/etc/systemd/system/ghostbox-mac.service
+readonly BOOT_UNIT=/etc/systemd/system/ghostbox-bootcheck.service
 readonly TUNNEL_UNIT=/etc/systemd/system/stealth-tunnel.service
 readonly STUNNEL_UNIT=/etc/systemd/system/ghostbox-stunnel.service
 readonly STUNNEL_CONF=/etc/stunnel/ghostbox.conf
 readonly NETD_FILE=/etc/systemd/network/10-ghostbox.network
+readonly LINK_FILE=/etc/systemd/network/10-ghostbox.link
+readonly NM_CONF=/etc/NetworkManager/conf.d/99-ghostbox.conf
 readonly SYSCTL_FILE=/etc/sysctl.d/90-stealth.conf
 readonly LLDP_CONF=/etc/lldpd.conf
 readonly LOG_FILE=/var/log/ghostbox.log
+readonly BOOT_LOG=/var/log/ghostbox-boot.log
 readonly LOCK_FILE=/run/ghostbox.lock
 readonly DHCP_CD_CONF=/etc/dhcpcd.conf
 readonly DHCP_CLIENT_CONF=/etc/dhcp/dhclient.conf
+readonly INSTALLED_SELF=/usr/local/sbin/ghostbox
 
 readonly OUI_APPLE="00:1b:63 3c:07:54 a4:83:e7 f0:18:98 8c:85:90 bc:92:6b d0:81:7a 00:23:df"
 readonly OUI_WINDOWS="00:14:22 3c:d9:2b 00:59:07 1c:39:47 2c:56:dc 44:37:e6 70:5a:0f"
@@ -73,8 +152,8 @@ readonly PRL_MACOS="1,3,6,15,119,95,252,44,46"
 readonly PRL_LINUX="1,3,6,12,15,28,42"
 
 CMD=menu
-YES=0; QUIET=0; VERBOSE=0; DRY=0; FORCE=0; PERSIST=1
-JSON=0; PARANOID=0; IDENTITY=1; LLDP=1; STUNNEL=0
+YES=0; QUIET=0; VERBOSE=0; DRY=0; FORCE=0; PERSIST=1; BOOTCHECK=0
+JSON=0; PARANOID=0; IDENTITY=1; LLDP=1; STUNNEL=0; QUICK=0
 ENGAGEMENT=''; PROFILE=${PROFILE-}; PRESET=${PRESET-}
 IFACE=${IFACE-}; MAC=${MAC-}; OUI=${OUI-}; HOST=${HOST-}
 MAC_EXPLICIT=0
@@ -99,7 +178,7 @@ die_pre()   { printf 'PREFLIGHT: %s\n' "$*" >&2; exit 3; }
 trap 'printf "ERROR: %s failed at line %s\n" "${BASH_SOURCE[0]}" "$LINENO" >&2' ERR
 trap 'printf "\n"; exit 130' INT TERM
 
-usage() { sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,120p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # --------------------------------------------------------------- helpers ----
 ask() {
@@ -116,7 +195,6 @@ require_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "must run as root: sudo $P
 need()    { command -v "$1" >/dev/null 2>&1; }
 
 json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-
 is_wireless() { [[ -d /sys/class/net/$1/wireless ]]; }
 
 default_iface() {
@@ -165,6 +243,7 @@ seed_rng() {
 }
 
 # -------------------------------------------------------------- profiles ----
+# sysdesc/portdesc exist so LLDP does not out the box as Debian on an Apple OUI.
 profile_get() {
     case $1:$2 in
         windows:ttl)   printf '128' ;;
@@ -194,7 +273,7 @@ profile_get() {
         generic:ouis)  printf '' ;;
         generic:hosts) printf 'host-%04x' $(( RANDOM & 0xffff )) ;;
         generic:sysdesc) printf 'Linux 6.5.0' ;;
-        generic:portdesc) printf "$IFACE" ;;
+        generic:portdesc) printf '%s' "$IFACE" ;;
         *)             return 1 ;;
     esac
 }
@@ -203,13 +282,13 @@ profile_list() {
     cat <<'EOF'
 Profiles and what each spoofs:
 
-  windows   MSFT 5.0 vendor class, Windows parameter request list,
-            TTL 128, timestamps off, DESKTOP-XXXX, consumer PC OUI,
-            Windows LLDP sysdescr, Intel port description.
+  windows   MSFT 5.0 vendor class, Windows request list, TTL 128,
+            timestamps off, DESKTOP-XXXX, consumer PC OUI, Windows
+            LLDP sysdescr, Intel port description.
 
-  mac       Apple OUI, Apple request list (incl. LDAP/WPAD),
-            TTL 64, timestamps on, MacBook-Pro.local, Darwin LLDP
-            sysdescr, en0 port description. Fingerprint only.
+  mac       Apple OUI, Apple request list (incl. LDAP/WPAD), TTL 64,
+            timestamps on, MacBook-Pro.local, Darwin sysdescr, en0.
+            Fingerprint only, still Linux at the TCP layer.
 
   linux     Real laptop OUI, Linux request list, TTL 64,
             timestamps on, ubuntu-xxxx, Ubuntu sysdescr.
@@ -218,9 +297,8 @@ Profiles and what each spoofs:
 
   custom    Flags only, nothing implied.
 
-Backends: networkd (best control), dhclient, dhcpcd, nm (no request-list
-control). Use --backend networkd on Kali Pis; it unmanages the NIC from
-NetworkManager first.
+Backends: networkd (best control, unmanages from NM), dhclient, dhcpcd,
+nm (cannot set the request list). Use --backend networkd on Kali Pis.
 EOF
 }
 
@@ -244,15 +322,16 @@ identity_apply() {
         cp -a /etc/ssh/ssh_host_* "$d/identity/ssh/"
     fi
 
-    local mid
-    mid=$(rand_hex 32)
+    local mid; mid=$(rand_hex 32)
     printf '%s\n' "$mid" >/etc/machine-id
     chmod 0444 /etc/machine-id
     install -d -m 0755 /var/lib/dbus
     printf '%s\n' "$mid" >/var/lib/dbus/machine-id
     chmod 0444 /var/lib/dbus/machine-id
 
-    # DUID stores, so the next DHCP exchange uses a fresh one
+    # DUID stores. Deleting these means the next boot mints a fresh DUID
+    # derived from the new machine-id. This is the cross-engagement
+    # correlator most teams forget about.
     rm -f /var/lib/dhcpcd/duid /var/lib/dhcpcd5/duid /var/lib/systemd/network/duid 2>/dev/null || true
     rm -f /var/lib/NetworkManager/dhclient-*.lease /var/lib/dhcp/dhclient*.leases 2>/dev/null || true
 
@@ -262,7 +341,7 @@ identity_apply() {
         systemctl try-restart ssh.service >/dev/null 2>&1 || true
     fi
     ok "machine-id $mid, DUID cleared, host keys regenerated"
-    note "machine-id finalises on reboot; DUID applies at next lease"
+    note "machine-id finalises on reboot, DUID at next lease"
 }
 
 identity_revert() {
@@ -298,11 +377,8 @@ lldp_apply() {
 
 lldp_revert() {
     systemctl disable --now lldpd.service >/dev/null 2>&1 || true
-    if [[ -f $ENG_PATH/lldpd.conf.bak ]]; then
-        cp -a "$ENG_PATH/lldpd.conf.bak" "$LLDP_CONF"
-    else
-        rm -f "$LLDP_CONF"
-    fi
+    if [[ -f $ENG_PATH/lldpd.conf.bak ]]; then cp -a "$ENG_PATH/lldpd.conf.bak" "$LLDP_CONF"
+    else rm -f "$LLDP_CONF"; fi
     ok "lldpd stopped"
 }
 
@@ -335,6 +411,23 @@ nm_manages() {
     local s
     s=$(nmcli -g GENERAL.STATE dev show "$IFACE" 2>/dev/null || true)
     [[ -n $s && $s != *unmanaged* ]]
+}
+
+# Persist the unmanage so NetworkManager does not re-grab the NIC at boot.
+# The runtime `nmcli dev set managed no` alone is lost on reboot.
+nm_unmanage_persist() {
+    (( DRY )) && return 0
+    install -d -m 0755 "$(dirname "$NM_CONF")"
+    printf '[keyfile]\nunmanaged-devices=interface-name:%s\n' "$IFACE" >"$NM_CONF"
+    chmod 0644 "$NM_CONF"
+    nmcli dev set "$IFACE" managed no >/dev/null 2>&1 || warn "could not unmanage $IFACE"
+}
+
+nm_remanage() {
+    if [[ -f $ENG_PATH/nm_conf.bak ]]; then cp -a "$ENG_PATH/nm_conf.bak" "$NM_CONF"
+    else rm -f "$NM_CONF"; fi
+    need nmcli && nmcli dev set "$IFACE" managed yes >/dev/null 2>&1 || true
+    systemctl try-restart NetworkManager >/dev/null 2>&1 || true
 }
 
 # ----------------------------------------------------------- network ops ----
@@ -389,6 +482,7 @@ set_hostname() {
         printf '%s\n' "$h" >/etc/hostname; hostname "$h"
     fi
     update_hosts "$h"
+    # avahi caches the old name, restart so mDNS re-announces correctly
     systemctl try-restart avahi-daemon >/dev/null 2>&1 || true
     [[ $(hostname) == "$h" ]]
 }
@@ -431,7 +525,8 @@ capture_originals() {
     [[ -f $DHCP_CD_CONF ]] && cp -a "$DHCP_CD_CONF" "$ENG_PATH/dhcpcd.conf.bak"
     [[ -f $DHCP_CLIENT_CONF ]] && cp -a "$DHCP_CLIENT_CONF" "$ENG_PATH/dhclient.conf.bak"
     [[ -f $NETD_FILE ]] && cp -a "$NETD_FILE" "$ENG_PATH/network.bak"
-    nm_manages && nmcli -g GENERAL.CONNECTION dev show "$IFACE" >"$ENG_PATH/nm_conn" 2>/dev/null || true
+    [[ -f $LINK_FILE ]] && cp -a "$LINK_FILE" "$ENG_PATH/link.bak"
+    [[ -f $NM_CONF ]] && cp -a "$NM_CONF" "$ENG_PATH/nm_conf.bak"
     chmod 0600 "$ENG_PATH"/* 2>/dev/null || true
     return 0
 }
@@ -471,7 +566,7 @@ write_manifest() {
 
 # --------------------------------------------------------------- appliers ----
 apply_mac() {
-    local mac=$1 cur i
+    local mac=$1 cur i ip_bin
     say "MAC $IFACE -> $mac"
     if (( DRY )); then note "would set $mac"; return 0; fi
 
@@ -480,17 +575,14 @@ apply_mac() {
         if [[ -n $c ]]; then
             local prop=ethernet.cloned-mac-address
             is_wireless "$IFACE" && prop=wifi.cloned-mac-address
-            nmcli con mod "$c" "$prop" "$mac" >/dev/null 2>&1 ||
-                warn "nmcli could not set $prop"
+            nmcli con mod "$c" "$prop" "$mac" >/dev/null 2>&1 || warn "nmcli could not set $prop"
             nmcli con up "$c" >/dev/null 2>&1 || true
             sleep 3
         fi
     fi
 
     cur=$(get_mac "$IFACE")
-    if [[ ${cur,,} != "${mac,,}" ]]; then
-        set_mac_raw "$IFACE" "$mac" || true
-    fi
+    [[ ${cur,,} != "${mac,,}" ]] && set_mac_raw "$IFACE" "$mac" || true
 
     for i in 1 2 3; do
         sleep 1
@@ -506,10 +598,25 @@ apply_mac() {
     ok "active and stable: $cur"
 
     (( PERSIST )) || { note "not persisted"; return 0; }
-    local ip_bin; ip_bin=$(command -v ip)
+
+    # Primary persistence: a udev .link file. udev applies it every time the
+    # device appears, which covers the USB-Ethernet enumeration race on Pi
+    # hardware that a boot-time oneshot cannot cover.
+    install -d -m 0755 /etc/systemd/network
+    install -m 0644 /dev/stdin "$LINK_FILE" <<EOF
+# ghostbox managed - applied by udev on every device add
+[Match]
+OriginalName=$IFACE
+
+[Link]
+MACAddress=$mac
+EOF
+
+    # Fallback oneshot, with a 30s wait for the device to exist.
+    ip_bin=$(command -v ip)
     install -m 0644 /dev/stdin "$MAC_UNIT" <<EOF
 [Unit]
-Description=ghostbox stealth MAC
+Description=ghostbox stealth MAC fallback
 ConditionPathExists=/sys/class/net/$IFACE
 After=local-fs.target
 Before=network-pre.target network.target dhcpcd.service NetworkManager.service networking.service systemd-networkd.service
@@ -518,6 +625,7 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'n=0; while [ ! -e /sys/class/net/$IFACE ] && [ \$n -lt 30 ]; do sleep 1; n=\$((n+1)); done; [ -e /sys/class/net/$IFACE ]'
 ExecStart=-$ip_bin link set dev $IFACE down
 ExecStart=$ip_bin link set dev $IFACE address $mac
 ExecStart=-$ip_bin link set dev $IFACE up
@@ -527,7 +635,7 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable ghostbox-mac.service >/dev/null 2>&1 || warn "could not enable ghostbox-mac"
-    ok "persisted"
+    ok "persisted via $LINK_FILE"
 }
 
 apply_hostname() {
@@ -549,7 +657,7 @@ apply_sysctl() {
     ok "TTL=$(sysctl -n net.ipv4.ip_default_ttl) ts=$(sysctl -n net.ipv4.tcp_timestamps)"
 }
 
-strip_block() { # file, start-marker, end-marker
+strip_block() {
     local f=$1 tmp
     [[ -f $f ]] || return 0
     grep -qF "$2" "$f" || return 0
@@ -573,9 +681,7 @@ apply_dhcp() {
 
     case $BACKEND_EFF in
         networkd)
-            if nm_manages; then
-                nmcli dev set "$IFACE" managed no >/dev/null 2>&1 || warn "could not unmanage $IFACE"
-            fi
+            nm_unmanage_persist
             install -d -m 0755 /etc/systemd/network
             {
                 printf '# ghostbox managed\n[Match]\nName=%s\n\n[Network]\nDHCP=ipv4\n' "$IFACE"
@@ -624,9 +730,7 @@ apply_dhcp() {
             fi
             warn "nm backend cannot set the request list; option 55 stays stock"
             ;;
-        none)
-            warn "no DHCP backend, fingerprint skipped"
-            ;;
+        none) warn "no DHCP backend, fingerprint skipped" ;;
     esac
     ok "configured"
 }
@@ -642,10 +746,13 @@ apply_tunnel() {
     if (( DRY )); then note "would install tunnel units"; return 0; fi
 
     if (( STUNNEL )); then
-        need stunnel || die "stunnel missing (apt-get install -y stunnel4)"
+        need stunnel || need stunnel4 || die "stunnel missing (apt-get install -y stunnel4)"
         install -d -m 0755 /etc/stunnel
         cat >"$STUNNEL_CONF" <<EOF
 # ghostbox managed
+# Client side of the TLS wrapper. The VPS must run stunnel in server mode
+# accepting TLS on ${VPS_PORT} and forwarding to 127.0.0.1:22, otherwise
+# the tunnel never comes up. See the STUNNEL block in the script header.
 [ssh]
 client = yes
 accept = 127.0.0.1:2222
@@ -671,6 +778,8 @@ EOF
         sleep 1
     fi
 
+    # HostKeyAlias keeps the stored host key under the real name even though
+    # the socket goes to loopback through stunnel.
     install -m 0644 /dev/stdin "$TUNNEL_UNIT" <<EOF
 [Unit]
 Description=ghostbox reverse SSH tunnel
@@ -707,9 +816,34 @@ EOF
     return 1
 }
 
+apply_bootcheck() {
+    (( BOOTCHECK )) || return 0
+    say "boot check"
+    if (( DRY )); then note "would install $BOOT_UNIT"; return 0; fi
+    install -m 0755 "$SELF" "$INSTALLED_SELF"
+    install -m 0644 /dev/stdin "$BOOT_UNIT" <<EOF
+[Unit]
+Description=ghostbox post-boot state check
+After=network-online.target ghostbox-mac.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$INSTALLED_SELF verify --quick --iface $IFACE
+StandardOutput=append:$BOOT_LOG
+StandardError=append:$BOOT_LOG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable ghostbox-bootcheck.service >/dev/null 2>&1 || warn "could not enable bootcheck"
+    ok "logs to $BOOT_LOG each boot"
+}
+
 # ---------------------------------------------------------------- verify ----
 VFAIL=0
-vchk() { # label, condition-exit, detail
+vchk() {
     if (( $2 == 0 )); then printf '[PASS] %s%s\n' "$1" "${3:+ ($3)}"
     else printf '[FAIL] %s%s\n' "$1" "${3:+ ($3)}"; VFAIL=1; fi
 }
@@ -730,7 +864,7 @@ do_verify() {
         *)       want_prl='' ;;
     esac
 
-    say "verify engagement $id"
+    say "verify $id"
     say ""
 
     local cur; cur=$(get_mac "$IFACE")
@@ -738,9 +872,7 @@ do_verify() {
     mac_is_unicast "$cur"; vchk "mac is unicast" $?
 
     local oui; oui=$(manifest_get "$id" OUI)
-    if [[ -n $oui ]]; then
-        [[ ${cur,,} == "${oui,,}:"* ]]; vchk "mac prefix is $oui" $?
-    fi
+    [[ -n $oui ]] && { [[ ${cur,,} == "${oui,,}:"* ]]; vchk "mac prefix is $oui" $?; }
 
     local t; t=$(sysctl -n net.ipv4.ip_default_ttl)
     [[ $t == "$want_ttl" ]]; vchk "ttl is $want_ttl" $? "$t"
@@ -749,11 +881,26 @@ do_verify() {
     [[ $(hostname) == "$want_host" ]]; vchk "hostname is $want_host" $? "$(hostname)"
 
     local mid; mid=$(cat /etc/machine-id)
-    [[ -f "$ENG_PATH/identity/machine-id.bak" ]] &&
+    if [[ -f "$ENG_PATH/identity/machine-id.bak" ]]; then
         [[ $mid != "$(cat "$ENG_PATH/identity/machine-id.bak")" ]]
-    vchk "machine-id rotated" $? "$mid"
+        vchk "machine-id rotated" $? "$mid"
+    fi
 
-    # forced reconnect, then re-check the MAC holds
+    # persistence wiring present?
+    if [[ $(manifest_get "$id" PERSIST) == 1 ]]; then
+        [[ -f $LINK_FILE ]] && grep -q "MACAddress=$want_mac" "$LINK_FILE"
+        vchk "udev .link installed" $?
+        systemctl is-enabled --quiet ghostbox-mac.service 2>/dev/null
+        vchk "fallback unit enabled" $?
+    fi
+
+    if (( QUICK )); then
+        say ""
+        if (( VFAIL )); then say "VERIFY FAILED"; exit 5; fi
+        say "VERIFY PASSED (quick)"
+        return 0
+    fi
+
     say ""
     say "forcing a reconnect to test mac stability"
     ip link set dev "$IFACE" down; sleep 1; ip link set dev "$IFACE" up
@@ -761,7 +908,6 @@ do_verify() {
     cur=$(get_mac "$IFACE")
     [[ ${cur,,} == "${want_mac,,}" ]]; vchk "mac survives reconnect" $? "$cur"
 
-    # capture one DHCP exchange
     if [[ -n $want_prl ]]; then
         say ""
         say "capturing one DHCP exchange (25s)"
@@ -779,27 +925,22 @@ do_verify() {
                     [[ $got == "$want_vendor" ]]; vchk "option 60 is $want_vendor" $? "$got"
                 fi
             else
-                warn "tshark absent, checking option 60 with tcpdump only"
-                if [[ -n $want_vendor ]] && tcpdump -r "$cap" -A 2>/dev/null | grep -qa "$want_vendor"; then
-                    vchk "option 60 present in capture" 0
-                elif [[ -n $want_vendor ]]; then
-                    vchk "option 60 present in capture" 1
+                warn "tshark absent, weak option 60 check only"
+                if [[ -n $want_vendor ]]; then
+                    tcpdump -r "$cap" -A 2>/dev/null | grep -qa "$want_vendor"
+                    vchk "option 60 present" $?
                 fi
             fi
         else
-            warn "no DHCP traffic captured; force a renew and retry"
+            warn "no DHCP traffic captured"
         fi
         rm -f "$cap"
     fi
 
-    # LLDP
     if [[ $(manifest_get "$id" LLDP) == 1 ]]; then
         say ""
-        if timeout 12 tcpdump -i "$IFACE" -c 1 'ether proto 0x88cc' >/dev/null 2>&1; then
-            vchk "lldp frames emitted" 0
-        else
-            vchk "lldp frames emitted" 1
-        fi
+        if timeout 12 tcpdump -i "$IFACE" -c 1 'ether proto 0x88cc' >/dev/null 2>&1
+        then vchk "lldp frames emitted" 0; else vchk "lldp frames emitted" 1; fi
     fi
 
     say ""
@@ -838,6 +979,8 @@ do_status() {
     printf '  TTL:         %s\n' "$(sysctl -n net.ipv4.ip_default_ttl 2>/dev/null || printf n/a)"
     printf '  Timestamps:  %s\n' "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || printf n/a)"
     printf '  LLDP:        %s\n' "$(systemctl is-active --quiet lldpd 2>/dev/null && printf advertising || printf off)"
+    printf '  .link:       %s\n' "$( [[ -f $LINK_FILE ]] && printf present || printf absent)"
+    printf '  bootcheck:   %s\n' "$(systemctl is-enabled --quiet ghostbox-bootcheck 2>/dev/null && printf enabled || printf no)"
     printf '  Tunnel:      %s\n' "$(systemctl is-active --quiet stealth-tunnel 2>/dev/null && printf up || printf down)"
     if [[ -n $id ]]; then
         printf '  Original:    %s / %s\n' \
@@ -861,9 +1004,7 @@ do_check() {
 
     if [[ -n $iface ]] && valid_iface "$iface"; then
         say "interface: $iface"
-        if is_wireless "$iface"; then
-            warn "$iface is wireless; brcmfmac may not hold a spoofed MAC"
-        fi
+        is_wireless "$iface" && warn "$iface is wireless; brcmfmac may not hold a spoofed MAC"
         local drv; drv=$(basename "$(readlink -f "/sys/class/net/$iface/device/driver" 2>/dev/null)" 2>/dev/null || true)
         [[ -n $drv ]] && say "driver: $drv"
     else
@@ -874,13 +1015,12 @@ do_check() {
     [[ $b == auto ]] && b=$(detect_backend)
     say "dhcp backend: $b"
     case $b in
-        none)   warn "no DHCP backend available, fingerprints will not work"; fail=1 ;;
-        nm)     warn "nm backend cannot set the request list; prefer --backend networkd" ;;
+        none)     warn "no DHCP backend, fingerprints will not work"; fail=1 ;;
+        nm)       warn "nm cannot set the request list; prefer --backend networkd" ;;
         networkd) need systemctl || { warn "networkd needs systemd"; fail=1; } ;;
     esac
     case ${PROFILE:-windows} in
-        windows|mac|linux)
-            [[ $b == networkd || $b == dhclient || $b == dhcpcd ]] || fail=1 ;;
+        windows|mac|linux) [[ $b == networkd || $b == dhclient || $b == dhcpcd ]] || fail=1 ;;
     esac
 
     (( LLDP )) && { need lldpd || warn "lldpd absent, LLDP will be skipped"; }
@@ -889,6 +1029,7 @@ do_check() {
         [[ -r ${SSH_KEY:-/root/.ssh/id_ed25519} ]] || { warn "SSH key unreadable"; fail=1; }
         (( STUNNEL )) && { need stunnel || need stunnel4 || { warn "stunnel missing"; fail=1; }; }
     fi
+    (( BOOTCHECK )) && [[ -w /usr/local/sbin ]] || { (( BOOTCHECK )) && { warn "/usr/local/sbin not writable"; fail=1; }; }
 
     local id; id=$(current_id)
     [[ -n $id ]] && warn "engagement $id active (use --force)"
@@ -943,8 +1084,8 @@ resolve_intent() {
     TTL_EFF=$TTL_OVERRIDE
 
     case ${TS_OVERRIDE,,} in
-        on|1|yes)  TS_EFF=1 ;;
-        off|0|no)  TS_EFF=0 ;;
+        on|1|yes) TS_EFF=1 ;;
+        off|0|no) TS_EFF=0 ;;
         *) die_usage "bad --ts: $TS_OVERRIDE" ;;
     esac
 
@@ -962,6 +1103,7 @@ resolve_intent() {
         valid_port "$VPS_PORT" || die_usage "bad VPS port"
         valid_port "$RPORT"    || die_usage "bad remote port"
         valid_port "$LPORT"    || die_usage "bad local port"
+        (( STUNNEL )) && warn "stunnel needs the VPS side listening on $VPS_PORT, see header"
     else
         SETUP_SSH=N
     fi
@@ -978,10 +1120,11 @@ print_plan() {
     note "TTL:        $TTL_EFF   timestamps: $TS_EFF"
     note "backend:    $BACKEND_EFF"
     note "identity:   $IDENTITY   lldp: $LLDP   persist: $PERSIST"
-    note "tunnel:     $SETUP_SSH${STUNNEL:+ +tls}"
+    note "tunnel:     $SETUP_SSH${STUNNEL:+ +tls}   bootcheck: $BOOTCHECK"
     [[ $SETUP_SSH == Y ]] && note "  ->         $VPS_USER@$VPS_HOST:$VPS_PORT -R $RPORT:$LPORT"
     note "seed:       $SEED"
     say ""
+    note "all of this survives reboot. sync before powering down."
 }
 
 run_apply() {
@@ -1007,11 +1150,14 @@ run_apply() {
     if [[ $SPOOF_DHCP != off ]]; then say "[$step/$total] DHCP"; apply_dhcp "$DHCP_KIND"; (( step++ )); fi
     if (( LLDP )); then say "[$step/$total] LLDP"; lldp_apply; (( step++ )); fi
     if [[ $SETUP_SSH == Y ]]; then say "[$step/$total] tunnel"; apply_tunnel || true; (( step++ )); fi
+    apply_bootcheck
 
     renew_lease "$IFACE"
+    (( DRY )) || sync
     say ""
     do_status
     (( PARANOID )) && { say ""; do_verify; }
+    say "ready to deploy. sync done, power off when you are."
 }
 
 # ----------------------------------------------------------------- revert ----
@@ -1026,24 +1172,24 @@ do_revert() {
     say "Reverting $id"
 
     systemctl disable --now ghostbox-mac.service 2>/dev/null || true
+    systemctl disable --now ghostbox-bootcheck.service 2>/dev/null || true
     systemctl disable --now stealth-tunnel.service 2>/dev/null || true
     systemctl disable --now ghostbox-stunnel.service 2>/dev/null || true
-    rm -f "$MAC_UNIT" "$TUNNEL_UNIT" "$STUNNEL_UNIT" "$STUNNEL_CONF"
+    rm -f "$MAC_UNIT" "$BOOT_UNIT" "$TUNNEL_UNIT" "$STUNNEL_UNIT" "$STUNNEL_CONF"
+    rm -f "$LINK_FILE" "$INSTALLED_SELF" "$BOOT_LOG"
     systemctl daemon-reload 2>/dev/null || true
-    ok "services removed"
+    ok "services and .link removed"
 
-    # DHCP config
     local be; be=$(manifest_get "$id" BACKEND)
     strip_block "$DHCP_CD_CONF" '# >>> ghostbox >>>' '# <<< ghostbox <<<'
     strip_block "$DHCP_CLIENT_CONF" '# >>> ghostbox >>>' '# <<< ghostbox <<<'
-    if [[ -f $d/network.bak ]]; then cp -a "$d/network.bak" "$NETD_FILE"
-    else rm -f "$NETD_FILE"; fi
+    if [[ -f $d/network.bak ]]; then cp -a "$d/network.bak" "$NETD_FILE"; else rm -f "$NETD_FILE"; fi
+    if [[ -f $d/link.bak ]]; then cp -a "$d/link.bak" "$LINK_FILE"; fi
     if [[ -f $d/dhcpcd.conf.bak ]]; then cp -a "$d/dhcpcd.conf.bak" "$DHCP_CD_CONF"; fi
     if [[ -f $d/dhclient.conf.bak ]]; then cp -a "$d/dhclient.conf.bak" "$DHCP_CLIENT_CONF"; fi
-    if [[ $be == networkd ]] && need nmcli && [[ -f $d/nm_conn ]]; then
-        nmcli dev set "$iface" managed yes >/dev/null 2>&1 || true
+    if [[ $be == networkd ]] && need nmcli; then
+        nm_remanage
         systemctl disable --now systemd-networkd >/dev/null 2>&1 || true
-        nmcli con up "$(cat "$d/nm_conn")" >/dev/null 2>&1 || true
     fi
     ok "DHCP config restored"
 
@@ -1065,6 +1211,7 @@ do_revert() {
     renew_lease "$iface"
     mv "$d" "$d.reverted" 2>/dev/null || true
     rm -f "$CURRENT_FILE"
+    sync
     ok "engagement $id archived"
 }
 
@@ -1145,8 +1292,10 @@ parse_args() {
             apply|revert|status|check|verify|profiles|history|menu) CMD=$1; shift ;;
             preset) shift; cmd_preset "${1-}" "${2-}"; exit 0 ;;
             -h|--help) usage; exit 0 ;;
-            --paranoid) PARANOID=1; IDENTITY=1; LLDP=1; BACKEND=networkd
+            --paranoid) PARANOID=1; IDENTITY=1; LLDP=1; BACKEND=networkd; BOOTCHECK=1
                         [[ -z $VPS_PORT ]] && VPS_PORT=443; shift ;;
+            --quick|--post-boot) QUICK=1; shift ;;
+            --enable-bootcheck) BOOTCHECK=1; shift ;;
             -p|--profile)  PROFILE=${2:?}; shift 2 ;;
             -i|--iface)    IFACE=${2:?}; shift 2 ;;
             -m|--mac)      MAC=${2:?}; MAC_EXPLICIT=1; shift 2 ;;
