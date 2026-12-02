@@ -432,6 +432,15 @@ revert() {
     echo "  Done. Box is back to stock."
 }
 
+# --- HELPER: Clear screen ---
+clear_screen() {
+    if command -v clear >/dev/null 2>&1; then
+        clear
+    else
+        printf '\033c'
+    fi
+}
+
 # --- MAIN MENU ---
 # Save originals on first run
 while [[ $# -gt 0 ]]; do
@@ -478,6 +487,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
 fi
 
 while true; do
+    clear_screen
     echo
     echo "========================================="
     echo "  GHOSTBOX"
@@ -490,6 +500,7 @@ while true; do
     echo "  0) Quit"
     echo "========================================="
     read -rp "  Select: " CHOICE
+    clear_screen
 
     case $CHOICE in
         1) full_setup ;;
@@ -503,7 +514,10 @@ while true; do
             read -rp "  New hostname: " NEW_HOST
             apply_hostname "$NEW_HOST"
             ;;
-        4) show_status ;;
+        4)
+            show_status
+            read -rp "Press Enter to return to the main menu..."
+            ;;
         5) revert ;;
         0) echo "Bye."; exit 0 ;;
         *) echo "  Invalid option." ;;
