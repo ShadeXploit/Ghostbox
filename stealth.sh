@@ -6,7 +6,131 @@ IFACE="eth0"
 MAC_FILE="/etc/ghostbox/mac"
 HOST_FILE="/etc/ghostbox/hostname"
 
-mkdir -p /etc/ghostbox
+# --- DHCP BACKEND DETECTION ---
+detect_dhcp_backend() {
+    if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
+        DHCP_BACKEND="networkmanager"
+    elif systemctl list-unit-files --no-pager 2>/dev/null | grep -q '^dhcpcd\.service'; then
+        DHCP_BACKEND="dhcpcd"
+    elif systemctl list-unit-files --no-pager 2>/dev/null | grep -q '^systemd-networkd\.service'; then
+        DHCP_BACKEND="networkd"
+    else
+        DHCP_BACKEND="unknown"
+    fi
+}
+
+nm_connection_name() {
+    nmcli -t -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null | cut -d: -f2-
+}
+
+apply_dhcp_windows() {
+    detect_dhcp_backend
+
+    case "$DHCP_BACKEND" in
+        dhcpcd)
+            if [[ ! -f /etc/dhcpcd.conf ]]; then
+                echo "      ✗ /etc/dhcpcd.conf not found"
+                return 1
+            fi
+            cp -n /etc/dhcpcd.conf /etc/dhcpcd.conf.bak
+            sed -i '/# --- Stealth: Windows DHCP fingerprint ---/,$d' /etc/dhcpcd.conf
+            cat >> /etc/dhcpcd.conf << 'EOF'
+
+# --- Stealth: Windows DHCP fingerprint ---
+vendorclass "MSFT 5.0"
+EOF
+            if systemctl restart dhcpcd.service >/dev/null 2>&1; then
+                echo "      ✓ DHCP spoofing active (dhcpcd)"
+            else
+                echo "      ✗ dhcpcd restart failed"
+                return 1
+            fi
+            ;;
+
+        networkmanager)
+            local CON_NAME
+            CON_NAME=$(nm_connection_name)
+            if [[ -z "$CON_NAME" || "$CON_NAME" == "--" ]]; then
+                echo "      ✗ No NetworkManager connection found for $IFACE"
+                return 1
+            fi
+
+            # Save original NetworkManager values once so revert can restore them.
+            nmcli -g ipv4.dhcp-vendor-class-identifier connection show "$CON_NAME" 2>/dev/null > /etc/ghostbox/nm-vendor-backup
+            nmcli -g ipv4.dhcp-send-hostname connection show "$CON_NAME" 2>/dev/null > /etc/ghostbox/nm-send-hostname-backup
+
+            if nmcli connection modify "$CON_NAME" \
+                ipv4.dhcp-vendor-class-identifier "MSFT 5.0" \
+                ipv4.dhcp-send-hostname no && \
+               nmcli connection up "$CON_NAME" >/dev/null 2>&1; then
+                echo "      ✓ DHCP vendor class set to MSFT 5.0 (NetworkManager)"
+            else
+                echo "      ✗ Failed to apply NetworkManager DHCP settings"
+                return 1
+            fi
+            ;;
+
+        networkd)
+            echo "      ✗ systemd-networkd detected; /etc/dhcpcd.conf is not used"
+            return 1
+            ;;
+
+        *)
+            echo "      ✗ Could not detect a supported DHCP backend"
+            return 1
+            ;;
+    esac
+}
+
+revert_dhcp_windows() {
+    detect_dhcp_backend
+
+    case "$DHCP_BACKEND" in
+        dhcpcd)
+            if [[ -f /etc/dhcpcd.conf.bak ]]; then
+                cp /etc/dhcpcd.conf.bak /etc/dhcpcd.conf
+                rm -f /etc/dhcpcd.conf.bak
+                if systemctl restart dhcpcd.service >/dev/null 2>&1; then
+                    echo "  ✓ DHCP reverted"
+                else
+                    echo "  ✗ DHCP config restored but dhcpcd could not be restarted"
+                fi
+            else
+                sed -i '/# --- Stealth: Windows DHCP fingerprint ---/,$d' /etc/dhcpcd.conf 2>/dev/null
+                if systemctl restart dhcpcd.service >/dev/null 2>&1; then
+                    echo "  ✓ DHCP reverted"
+                else
+                    echo "  ✓ DHCP config removed (dhcpcd service unavailable)"
+                fi
+            fi
+            ;;
+
+        networkmanager)
+            local CON_NAME
+            CON_NAME=$(nm_connection_name)
+            if [[ -n "$CON_NAME" && "$CON_NAME" != "--" ]]; then
+                local OLD_VENDOR="" OLD_SEND="yes"
+                [[ -f /etc/ghostbox/nm-vendor-backup ]] && OLD_VENDOR=$(tr -d '\r\n' </etc/ghostbox/nm-vendor-backup)
+                [[ -f /etc/ghostbox/nm-send-hostname-backup ]] && OLD_SEND=$(tr -d '\r\n' </etc/ghostbox/nm-send-hostname-backup)
+                [[ -z "$OLD_VENDOR" ]] && OLD_VENDOR=""
+                [[ -z "$OLD_SEND" ]] && OLD_SEND="yes"
+
+                nmcli connection modify "$CON_NAME" \
+                    ipv4.dhcp-vendor-class-identifier "$OLD_VENDOR" \
+                    ipv4.dhcp-send-hostname "$OLD_SEND" >/dev/null 2>&1
+                nmcli connection up "$CON_NAME" >/dev/null 2>&1
+                rm -f /etc/ghostbox/nm-vendor-backup /etc/ghostbox/nm-send-hostname-backup
+                echo "  ✓ DHCP reverted"
+            else
+                echo "  ✓ DHCP settings unchanged (no active connection)"
+            fi
+            ;;
+
+        *)
+            echo "  ✓ DHCP: no supported DHCP service to restart"
+            ;;
+    esac
+}
 
 # --- HELPER: Apply MAC ---
 apply_mac() {
@@ -69,8 +193,17 @@ show_status() {
     echo "  Hostname:   $(hostname)"
     echo "  TTL:        $(sysctl -n net.ipv4.ip_default_ttl 2>/dev/null || echo 'N/A')"
     echo "  Timestamps: $(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo 'N/A')"
+    detect_dhcp_backend
     if [[ -f /etc/dhcpcd.conf ]] && grep -q "MSFT 5.0" /etc/dhcpcd.conf 2>/dev/null; then
         echo "  DHCP:       Windows spoof active"
+    elif [[ "$DHCP_BACKEND" == "networkmanager" ]]; then
+        local CON_NAME
+        CON_NAME=$(nm_connection_name)
+        if [[ -n "$CON_NAME" ]] && nmcli -g ipv4.dhcp-vendor-class-identifier connection show "$CON_NAME" 2>/dev/null | grep -q "MSFT 5.0"; then
+            echo "  DHCP:       Windows spoof active"
+        else
+            echo "  DHCP:       default"
+        fi
     else
         echo "  DHCP:       default"
     fi
@@ -131,18 +264,11 @@ EOF
     # 4. DHCP
     if [[ "$SPOOF_DHCP" == "Y" ]]; then
         echo "[4/5] Spoofing DHCP as Windows"
-        cp /etc/dhcpcd.conf /etc/dhcpcd.conf.bak 2>/dev/null
-        # Remove previous stealth block if re-running
-        sed -i '/# --- Stealth: Windows DHCP fingerprint ---/,$d' /etc/dhcpcd.conf
-        cat >> /etc/dhcpcd.conf << 'EOF'
-
-# --- Stealth: Windows DHCP fingerprint ---
-vendorclass "MSFT 5.0"
-option param_req_list 1,3,6,15,26,28,41,43,44,45,46,47,48,49,51,52,53,54,57,58,59,60,61,66,67,68,70,71,119,121,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
-EOF
-        systemctl restart dhcpcd
-        sleep 2
-        echo "      ✓ DHCP spoofing active (persists via /etc/dhcpcd.conf)"
+        if apply_dhcp_windows; then
+            :
+        else
+            echo "      DHCP spoof was not applied"
+        fi
     fi
 
     # 5. Autossh
@@ -223,11 +349,7 @@ revert() {
     echo "  ✓ Sysctl reverted"
 
     # DHCP
-    if [[ -f /etc/dhcpcd.conf.bak ]]; then
-        cp /etc/dhcpcd.conf.bak /etc/dhcpcd.conf
-        systemctl restart dhcpcd
-        echo "  ✓ DHCP reverted"
-    fi
+    revert_dhcp_windows
 
     # Services
     systemctl disable --now ghostbox-mac 2>/dev/null
@@ -280,4 +402,4 @@ while true; do
         0) echo "Bye."; exit 0 ;;
         *) echo "  Invalid option." ;;
     esac
-done   
+done
