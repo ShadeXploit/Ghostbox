@@ -1,10 +1,70 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ghostbox.sh - Drop box fingerprinting setup
 # Run as root: sudo bash ghostbox.sh
+
+set -u
+set -o pipefail
+umask 077
 
 IFACE="eth0"
 MAC_FILE="/etc/ghostbox/mac"
 HOST_FILE="/etc/ghostbox/hostname"
+AUDIT_LOG="/var/log/ghostbox.log"
+DRY_RUN="0"
+
+usage() {
+    cat << EOF
+Usage: $(basename "$0") [options]
+
+Options:
+  -i, --interface NAME  Network interface (default: eth0)
+  -d, --dry-run         Validate and report the plan without changing the system
+  -h, --help            Show this help
+EOF
+}
+
+log_action() {
+    printf '[%s] %s\n' "$(date --iso-8601=seconds 2>/dev/null || date)" "$*" >> "$AUDIT_LOG" 2>/dev/null || true
+}
+
+valid_mac() {
+    [[ "$1" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || return 1
+    local first_octet
+    first_octet=$(cut -d: -f1 <<< "$1")
+    (( (16#$first_octet & 1) == 0 ))
+}
+
+valid_hostname() {
+    [[ -n "$1" && ${#1} -le 64 && "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+preflight() {
+    if [[ "$EUID" -ne 0 ]]; then
+        echo "ERROR: This script must be run as root." >&2
+        exit 1
+    fi
+
+    local -a required=(bash ip hostnamectl systemctl sed awk grep cat tr sleep)
+    local -a missing=()
+    local command_name
+    for command_name in "${required[@]}"; do
+        command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        echo "ERROR: Missing required commands: ${missing[*]}" >&2
+        exit 1
+    fi
+
+    if [[ ! -d "/sys/class/net/$IFACE" ]]; then
+        echo "ERROR: Network interface '$IFACE' does not exist." >&2
+        echo "Available interfaces: $(ls /sys/class/net 2>/dev/null | tr '\n' ' ')" >&2
+        exit 1
+    fi
+
+    mkdir -p /etc/ghostbox
+    touch "$AUDIT_LOG" 2>/dev/null || true
+    log_action "preflight interface=$IFACE euid=$EUID dry_run=$DRY_RUN"
+}
 
 # --- DHCP BACKEND DETECTION ---
 detect_dhcp_backend() {
@@ -135,10 +195,15 @@ revert_dhcp_windows() {
 # --- HELPER: Apply MAC ---
 apply_mac() {
     local NEW_MAC="$1"
+    if ! valid_mac "$NEW_MAC"; then
+        echo "      ✗ Invalid MAC address: $NEW_MAC"
+        return 1
+    fi
+    log_action "apply_mac interface=$IFACE mac=$NEW_MAC"
     echo "Setting MAC to $NEW_MAC on $IFACE"
-    ip link set $IFACE down
-    ip link set $IFACE address $NEW_MAC
-    ip link set $IFACE up
+    ip link set "$IFACE" down || return 1
+    ip link set "$IFACE" address "$NEW_MAC" || { ip link set "$IFACE" up; return 1; }
+    ip link set "$IFACE" up || return 1
     CURRENT_MAC=$(ip link show $IFACE | grep ether | awk '{print $2}')
     if [[ "$CURRENT_MAC" == "$NEW_MAC" ]]; then
         echo "      ✓ MAC set: $CURRENT_MAC"
@@ -173,6 +238,11 @@ EOF
 # --- HELPER: Apply hostname ---
 apply_hostname() {
     local NEW_HOST="$1"
+    if ! valid_hostname "$NEW_HOST"; then
+        echo "      ✗ Invalid hostname: $NEW_HOST"
+        return 1
+    fi
+    log_action "apply_hostname hostname=$NEW_HOST"
     echo "Setting hostname to $NEW_HOST"
     hostnamectl set-hostname "$NEW_HOST"
     sed -i "/^127.0.1.1/d" /etc/hosts
@@ -364,11 +434,47 @@ revert() {
 
 # --- MAIN MENU ---
 # Save originals on first run
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -i|--interface)
+            [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+            IFACE="$2"
+            shift 2
+            ;;
+        -d|--dry-run)
+            DRY_RUN="1"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+preflight
+
+# Save originals only after the selected interface is validated.
 if [[ ! -f /etc/ghostbox/original_mac ]]; then
-    echo "$(ip link show $IFACE | grep ether | awk '{print $2}')" > /etc/ghostbox/original_mac
+    ip link show "$IFACE" | awk '/ether/{print $2; exit}' > /etc/ghostbox/original_mac
 fi
 if [[ ! -f /etc/ghostbox/original_hostname ]]; then
-    echo "$(hostname)" > /etc/ghostbox/original_hostname
+    hostname > /etc/ghostbox/original_hostname
+fi
+
+if [[ "$DRY_RUN" == "1" ]]; then
+    echo "DRY RUN - no system changes will be made"
+    echo "Interface: $IFACE"
+    echo "Current MAC: $(ip link show "$IFACE" 2>/dev/null | awk '/link\/ether/{print $2; exit}')"
+    echo "Current hostname: $(hostname)"
+    detect_dhcp_backend 2>/dev/null || true
+    echo "Detected DHCP backend: ${DHCP_BACKEND:-unknown}"
+    exit 0
 fi
 
 while true; do
